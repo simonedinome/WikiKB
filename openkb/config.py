@@ -13,6 +13,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "model": "gpt-5.4-mini",
     "language": "en",
     "pageindex_threshold": 20,
+    # BWH-domain extensions (see openkb/bwh/). Inert unless bwh_domain is true.
+    "bwh_domain": False,
+    "bwh_screenshots_base_url": "",
 }
 
 # Default entity-type vocabulary. Overridable per-KB via the optional
