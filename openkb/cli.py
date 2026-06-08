@@ -44,6 +44,11 @@ from openkb.config import DEFAULT_CONFIG, load_config, save_config, load_global_
 from openkb.converter import convert_document
 from openkb.log import append_log
 from openkb.schema import AGENTS_MD, INDEX_SEED, PAGE_CONTENT_DIRS
+from openkb.bwh import (
+    BWH_DEFAULT_MODEL,
+    BWH_SCREENSHOTS_BASE_URL,
+    load_bwh_agents_template,
+)
 
 # Suppress warnings after all imports — markitdown overrides filters at import time
 import warnings
@@ -496,7 +501,15 @@ def _stdin_is_tty() -> bool:
     callback=_language_option_callback,
     help="Wiki output language (e.g. 'en', 'ko'). Skips the interactive prompt when set.",
 )
-def init(model, language):
+@click.option(
+    "--bwh", "bwh", is_flag=True, default=False,
+    help=(
+        "Initialise a BWH-domain knowledge base: defaults language to 'it' and "
+        "the model to the BWH default, writes the BWH AGENTS.md, and seeds "
+        "bwh_domain + the screenshots base URL into config."
+    ),
+)
+def init(model, language, bwh):
     """Initialise a new knowledge base in the current directory."""
     openkb_dir = Path(".openkb")
     if openkb_dir.exists():
@@ -511,28 +524,31 @@ def init(model, language):
     click.echo("  DeepSeek:  deepseek/deepseek-v4-flash, deepseek/deepseek-v4-pro")
     click.echo("  Others:    see https://docs.litellm.ai/docs/providers")
     click.echo()
+    default_model = BWH_DEFAULT_MODEL if bwh else DEFAULT_CONFIG["model"]
     if model is None and _stdin_is_tty():
         model = _coerce_model(click.prompt(
-            f"Model (enter for default {DEFAULT_CONFIG['model']})",
-            default=DEFAULT_CONFIG["model"],
+            f"Model (enter for default {default_model})",
+            default=default_model,
             show_default=False,
         ))
     if not model:
-        model = DEFAULT_CONFIG["model"]
+        model = default_model
     api_key = click.prompt(
         "LLM API Key (saved to .env, enter to skip)",
         default="",
         hide_input=True,
         show_default=False,
     ).strip()
-    if language is None and _stdin_is_tty():
+    default_language = "it" if bwh else DEFAULT_CONFIG["language"]
+    # --bwh forces Italian; skip the prompt unless --language was passed explicitly.
+    if language is None and not bwh and _stdin_is_tty():
         language = _coerce_language(click.prompt(
-            f"Wiki language (enter for default {DEFAULT_CONFIG['language']})",
-            default=DEFAULT_CONFIG["language"],
+            f"Wiki language (enter for default {default_language})",
+            default=default_language,
             show_default=False,
         ))
     if not language:
-        language = DEFAULT_CONFIG["language"]
+        language = default_language
     # Create directory structure
     Path("raw").mkdir(exist_ok=True)
     Path("wiki/sources/images").mkdir(parents=True, exist_ok=True)
@@ -541,7 +557,8 @@ def init(model, language):
     Path("wiki/entities").mkdir(parents=True, exist_ok=True)
 
     # Write wiki files
-    Path("wiki/AGENTS.md").write_text(AGENTS_MD, encoding="utf-8")
+    agents_md = load_bwh_agents_template() if bwh else AGENTS_MD
+    Path("wiki/AGENTS.md").write_text(agents_md, encoding="utf-8")
     Path("wiki/index.md").write_text(INDEX_SEED, encoding="utf-8")
     Path("wiki/log.md").write_text("# Operations Log\n\n", encoding="utf-8")
 
@@ -552,6 +569,9 @@ def init(model, language):
         "language": language,
         "pageindex_threshold": DEFAULT_CONFIG["pageindex_threshold"],
     }
+    if bwh:
+        config["bwh_domain"] = True
+        config["bwh_screenshots_base_url"] = BWH_SCREENSHOTS_BASE_URL
     save_config(openkb_dir / "config.yaml", config)
     (openkb_dir / "hashes.json").write_text(json.dumps({}), encoding="utf-8")
 
@@ -1031,24 +1051,28 @@ def remove(ctx, identifier, keep_raw, keep_empty, dry_run, yes):
 
 
 def _refresh_schema(wiki_dir: Path) -> bool:
-    """Back up + overwrite ``wiki/AGENTS.md`` with the current ``AGENTS_MD``.
+    """Back up + overwrite ``wiki/AGENTS.md`` with the current bundled schema.
 
-    If the on-disk schema differs from the bundled default, copy it to
-    ``wiki/AGENTS.md.bak`` then overwrite with ``AGENTS_MD``. No-op when the
-    file is missing or already identical. Returns True if it overwrote.
+    The target schema is the BWH template when the KB has ``bwh_domain: true``
+    in its config, otherwise the standard ``AGENTS_MD``. If the on-disk schema
+    differs from the target, copy it to ``wiki/AGENTS.md.bak`` then overwrite.
+    No-op when the file is missing or already identical. Returns True if it
+    overwrote.
     """
     agents_file = wiki_dir / "AGENTS.md"
     if not agents_file.exists():
         # No-op when missing: get_agents_md() already falls back to the
         # bundled AGENTS_MD default at runtime, so there is nothing to refresh.
         return False
+    config = load_config(wiki_dir.parent / ".openkb" / "config.yaml")
+    target = load_bwh_agents_template() if config.get("bwh_domain") else AGENTS_MD
     current = agents_file.read_text(encoding="utf-8")
-    if current == AGENTS_MD:
+    if current == target:
         return False
     backup = wiki_dir / "AGENTS.md.bak"
     backup.write_text(current, encoding="utf-8")
     click.echo(f"  Backed up existing schema to {backup.relative_to(wiki_dir.parent)}")
-    agents_file.write_text(AGENTS_MD, encoding="utf-8")
+    agents_file.write_text(target, encoding="utf-8")
     click.echo("  Refreshed wiki/AGENTS.md to the current schema.")
     return True
 

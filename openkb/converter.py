@@ -102,7 +102,32 @@ def convert_document(src: Path, kb_dir: Path) -> ConvertResult:
     else:
         # Non-PDF, non-MD: use markitdown (docx, pptx, html, etc.)
         mid = MarkItDown()
-        result = mid.convert(str(src))
+        if config.get("bwh_domain") and src.suffix.lower() in (".html", ".htm"):
+            # BWH: rewrite local screenshot <img> paths to absolute hosted URLs
+            # before markitdown, so the compiled wiki points at the real images.
+            # Imports are local so the default pipeline never pulls in bs4.
+            import tempfile
+
+            from openkb.bwh.html_preprocessor import rewrite_image_urls
+
+            html = rewrite_image_urls(
+                src.read_text(encoding="utf-8"),
+                source_path=src,
+                base_url=config.get("bwh_screenshots_base_url", ""),
+            )
+            # Keep the .html/.htm suffix so markitdown dispatches to its HTML
+            # converter; delete=False + unlink-in-finally is Windows-safe.
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=src.suffix, delete=False, encoding="utf-8"
+            ) as tf:
+                tf.write(html)
+                tmp_path = Path(tf.name)
+            try:
+                result = mid.convert(str(tmp_path))
+            finally:
+                tmp_path.unlink(missing_ok=True)
+        else:
+            result = mid.convert(str(src))
         markdown = result.text_content
         markdown = extract_base64_images(markdown, doc_name, images_dir)
 
