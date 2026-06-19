@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from agents import Agent, Runner, function_tool
+from agents import Agent, RunHooks, Runner, function_tool
 
 from openkb.agent.tools import list_wiki_files, read_wiki_file
+from openkb.bwh.lint_logger import LintRunLogger
 
-MAX_TURNS = 50
+MAX_TURNS = 400
 from openkb.schema import get_agents_md
 
 _LINTER_INSTRUCTIONS_TEMPLATE = """\
@@ -82,6 +83,20 @@ def build_lint_agent(wiki_root: str, model: str, language: str = "en") -> Agent:
     )
 
 
+class _LintHooks(RunHooks):
+    """RunHooks adapter that forwards tool call events to LintRunLogger."""
+
+    def __init__(self, logger: LintRunLogger) -> None:
+        self._logger = logger
+
+    async def on_tool_start(self, context, agent, tool) -> None:
+        self._logger.log_step("tool_start", detail=getattr(tool, "name", str(tool)))
+
+    async def on_tool_end(self, context, agent, tool, result) -> None:
+        detail = f"{getattr(tool, 'name', str(tool))}: {str(result)[:100]}"
+        self._logger.log_step("tool_end", detail=detail)
+
+
 async def run_knowledge_lint(kb_dir: Path, model: str) -> str:
     """Run the semantic knowledge lint agent against the wiki.
 
@@ -92,6 +107,8 @@ async def run_knowledge_lint(kb_dir: Path, model: str) -> str:
     Returns:
         The agent's lint report as a Markdown string.
     """
+    from agents.exceptions import MaxTurnsExceeded
+
     from openkb.config import load_config
 
     openkb_dir = kb_dir / ".openkb"
@@ -101,6 +118,9 @@ async def run_knowledge_lint(kb_dir: Path, model: str) -> str:
     wiki_root = str(kb_dir / "wiki")
     agent = build_lint_agent(wiki_root, model, language=language)
 
+    reports_dir = kb_dir / "wiki" / "reports"
+    logger = LintRunLogger(reports_dir, max_turns=MAX_TURNS)
+
     prompt = (
         "Please audit this knowledge base wiki for semantic quality issues: "
         "contradictions, gaps, staleness, redundancy, and missing concept and "
@@ -108,5 +128,18 @@ async def run_knowledge_lint(kb_dir: Path, model: str) -> str:
         "entities as needed. Produce a structured Markdown report."
     )
 
-    result = await Runner.run(agent, prompt, max_turns=MAX_TURNS)
-    return result.final_output or "Knowledge lint completed. No output produced."
+    hooks = _LintHooks(logger)
+
+    try:
+        result = await Runner.run(agent, prompt, max_turns=MAX_TURNS, hooks=hooks)
+        logger.finalize(result, status="completed")
+        return result.final_output or "Knowledge lint completed. No output produced."
+    except MaxTurnsExceeded:
+        logger.turn_limit_reached(partial_output="")
+        return (
+            f"[WARNING] Knowledge lint reached the {MAX_TURNS}-turn limit. "
+            "Results are partial. See wiki/reports/ for the log."
+        )
+    except Exception as exc:
+        logger.error(exc)
+        raise
